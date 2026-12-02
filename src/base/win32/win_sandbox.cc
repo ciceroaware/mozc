@@ -584,17 +584,16 @@ bool SpawnSandboxedProcessImpl(std::wstring command_line,
     }
     // Without this flag, STARTUPINFOEX::lpAttributeList is ignored.
     creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
-    // Windows 8 and later allow nested jobs, hence CREATE_BREAKAWAY_FROM_JOB is
-    // optional. Set it only when JOB_OBJECT_LIMIT_BREAKAWAY_OK is set to
-    // minimize the impact on the existing job limitations if possible.
-    // TODO(google/mozc#1376): See if this can be removed or not.
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_info = {};
-    if (::QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation,
-                                    &job_info, sizeof(job_info), nullptr)) {
-      const DWORD job_flags = job_info.BasicLimitInformation.LimitFlags;
-      if ((job_flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) != 0) {
-        creation_flags |= CREATE_BREAKAWAY_FROM_JOB;
-      }
+  }
+
+  // Leave the job of the calling process when it is allowed, so that the new
+  // process is not bound to the lifetime and the limits of that job.
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_info = {};
+  if (::QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation,
+                                  &job_info, sizeof(job_info), nullptr)) {
+    const DWORD job_flags = job_info.BasicLimitInformation.LimitFlags;
+    if ((job_flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) != 0) {
+      creation_flags |= CREATE_BREAKAWAY_FROM_JOB;
     }
   }
 
