@@ -151,12 +151,13 @@ class WinSandbox {
     TokenLevel impersonation_level;
     IntegrityLevel integrity_level;
     uint32_t creation_flags;
-    bool use_locked_down_job;
+    // Not compatible with console applications launched with
+    // CREATE_NO_WINDOW, which fail to start under this restriction.
+    bool restrict_child_process_creation;
     bool in_system_dir;
   };
 
-  // Spawn a process specified by path as the specified integrity level and job
-  // level.
+  // Spawn a process specified by path as the specified integrity level.
   // Return true if process is successfully launched.
   // if pid is specified, pid of child process is set.
   static bool SpawnSandboxedProcess(absl::string_view path,

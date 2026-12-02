@@ -459,58 +459,6 @@ bool WinSandbox::AddKnownSidToKernelObject(HANDLE object, const SID* known_sid,
 
 // Local functions for SpawnSandboxedProcess.
 namespace {
-// This Windows job object wrapper class corresponds to the Job class in
-// Chromium sandbox library with JOB_LOCKDOWN except for LockedDownJob does not
-// set JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, which is not required by Mozc.
-// http://src.chromium.org/viewvc/chrome/trunk/src/sandbox/src/security_level.h?view=markup
-class LockedDownJob {
- public:
-  LockedDownJob() : job_handle_(nullptr) {}
-  LockedDownJob(const LockedDownJob&) = delete;
-  LockedDownJob& operator=(const LockedDownJob&) = delete;
-
-  ~LockedDownJob() {
-    if (job_handle_ != nullptr) {
-      ::CloseHandle(job_handle_);
-      job_handle_ = nullptr;
-    }
-  }
-
-  bool IsValid() const { return (job_handle_ != nullptr); }
-
-  DWORD Init(const wchar_t* job_name) {
-    if (job_handle_ != nullptr) {
-      return ERROR_ALREADY_INITIALIZED;
-    }
-    job_handle_ = ::CreateJobObject(nullptr, job_name);
-    if (job_handle_ == nullptr) {
-      return ::GetLastError();
-    }
-    {
-      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit_info = {};
-      limit_info.BasicLimitInformation.ActiveProcessLimit = 1;
-      limit_info.BasicLimitInformation.LimitFlags =
-          // Mozc does not use JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so that the
-          // child process can continue running even after the parent is
-          // terminated.
-          // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
-          JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION |
-          JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-      if (::SetInformationJobObject(job_handle_,
-                                    JobObjectExtendedLimitInformation,
-                                    &limit_info, sizeof(limit_info))) {
-        return ::GetLastError();
-      }
-    }
-    return ERROR_SUCCESS;
-  }
-
-  HANDLE GetJobHandle() const { return job_handle_; }
-
- private:
-  HANDLE job_handle_;
-};
-
 class StartupInfo {
  public:
   StartupInfo() = default;
@@ -520,9 +468,9 @@ class StartupInfo {
 
   STARTUPINFO* AsPtr() { return &startup_info_.StartupInfo; }
 
-  bool SetJob() {
+  bool RestrictChildProcessCreation() {
     Cleanup();
-    const bool result = SetJobWithoutCleanup();
+    const bool result = RestrictChildProcessCreationWithoutCleanup();
     if (!result) {
       Cleanup();
     }
@@ -530,12 +478,7 @@ class StartupInfo {
   }
 
  private:
-  bool SetJobWithoutCleanup() {
-    job_ = std::make_unique<LockedDownJob>();
-    const DWORD error_code = job_->Init(nullptr);
-    if (error_code != ERROR_SUCCESS) {
-      return false;
-    }
+  bool RestrictChildProcessCreationWithoutCleanup() {
     const DWORD attribute_count = 1;
     SIZE_T size = 0;
     ::InitializeProcThreadAttributeList(nullptr, attribute_count, 0, &size);
@@ -552,10 +495,12 @@ class StartupInfo {
       return false;
     }
     attribute_list_initialized_ = true;
+    // The attribute value needs to be valid until the attribute list is
+    // deleted.
     if (!::UpdateProcThreadAttribute(
-            startup_info_.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-            reinterpret_cast<PVOID>(job_->GetJobHandle()), sizeof(HANDLE),
-            nullptr, nullptr)) {
+            startup_info_.lpAttributeList, 0,
+            PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &child_process_policy_,
+            sizeof(child_process_policy_), nullptr, nullptr)) {
       return false;
     }
     return true;
@@ -570,10 +515,9 @@ class StartupInfo {
       std::free(startup_info_.lpAttributeList);
       startup_info_.lpAttributeList = nullptr;
     }
-    job_.reset();
   }
 
-  std::unique_ptr<LockedDownJob> job_;
+  DWORD child_process_policy_ = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
   STARTUPINFOEX startup_info_ = []() {
     STARTUPINFOEX info = {};
     info.StartupInfo.cb = sizeof(STARTUPINFOEX);
@@ -634,10 +578,12 @@ bool SpawnSandboxedProcessImpl(std::wstring command_line,
   DWORD creation_flags = info.creation_flags | CREATE_SUSPENDED;
 
   StartupInfo startup_info_;
-  if (info.use_locked_down_job) {
-    if (!startup_info_.SetJob()) {
+  if (info.restrict_child_process_creation) {
+    if (!startup_info_.RestrictChildProcessCreation()) {
       return false;
     }
+    // Without this flag, STARTUPINFOEX::lpAttributeList is ignored.
+    creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
     // Windows 8 and later allow nested jobs, hence CREATE_BREAKAWAY_FROM_JOB is
     // optional. Set it only when JOB_OBJECT_LIMIT_BREAKAWAY_OK is set to
     // minimize the impact on the existing job limitations if possible.
@@ -702,7 +648,7 @@ WinSandbox::SecurityInfo::SecurityInfo()
       impersonation_level(WinSandbox::USER_LOCKDOWN),
       integrity_level(WinSandbox::INTEGRITY_LEVEL_SYSTEM),
       creation_flags(0),
-      use_locked_down_job(false),
+      restrict_child_process_creation(false),
       in_system_dir(false) {}
 
 bool WinSandbox::SpawnSandboxedProcess(absl::string_view path,
