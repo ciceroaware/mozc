@@ -235,7 +235,7 @@ class RendererLauncher : public RendererLauncherInterface {
     info.primary_level = WinSandbox::USER_INTERACTIVE;
     info.impersonation_level = WinSandbox::USER_RESTRICTED_SAME_ACCESS;
     info.integrity_level = WinSandbox::INTEGRITY_LEVEL_LOW;
-    info.use_locked_down_job = true;
+    info.restrict_child_process_creation = true;
     info.in_system_dir = true;  // use system dir not to lock current directory
     info.creation_flags = CREATE_DEFAULT_ERROR_MODE;
 
