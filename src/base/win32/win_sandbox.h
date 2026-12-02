@@ -135,16 +135,6 @@ class WinSandbox {
   static wil::unique_hlocal_security_descriptor MakeSecurityDescriptor(
       ObjectSecurityType shareble_object_type);
 
-  // Adds an ACE represented by |known_sid| and |access| to the dacl of the
-  // kernel object referenced by |object|. |inheritance_flag| is a set of bit
-  // flags that determines whether other containers or objects can inherit the
-  // ACE from the primary object to which the ACL is attached.
-  // This method is basically compatible with the same name function in the
-  // Chromium sandbox library except for |inheritance_flag|.
-  static bool AddKnownSidToKernelObject(HANDLE object, const SID* known_sid,
-                                        DWORD inheritance_flag,
-                                        ACCESS_MASK access_mask);
-
   struct SecurityInfo {
     SecurityInfo();
     TokenLevel primary_level;
@@ -197,6 +187,11 @@ class WinSandbox {
   // (Access Control Entry) for "All Application Packages" group.
   static bool EnsureAllApplicationPackagesPermisssion(
       std::wstring_view file_name, AppContainerVisibilityType type);
+
+  // Returns true if |directory| already allows or is updated to allow the
+  // processes launched by SpawnSandboxedProcess to write to it: full access
+  // for the current user and the low integrity label, both inheritable.
+  static bool EnsureDirectoryWritableFromSandbox(std::wstring_view directory);
 
  protected:
   // Returns SDDL for given |shareble_object_type|.
