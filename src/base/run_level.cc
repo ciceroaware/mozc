@@ -34,7 +34,6 @@
 #endif  // __linux__
 
 #ifdef _WIN32
-#include <aclapi.h>
 #include <wil/resource.h>
 #include <windows.h>
 
@@ -42,8 +41,6 @@
 #include "absl/strings/string_view.h"
 #include "base/const.h"
 #include "base/system_util.h"
-#include "base/win32/wide_char.h"
-#include "base/win32/win_sandbox.h"
 #include "base/win32/win_util.h"
 #else  // _WIN32
 #include <unistd.h>
@@ -197,27 +194,7 @@ RunLevel::RunLevelType RunLevel::GetRunLevel(RunLevel::RequestType type) {
 
     // Get the user profile path here because of the same reason.
     // See http://b/2301066 for details.
-    const std::string user_dir = SystemUtil::GetUserProfileDirectory();
-
-    wil::unique_hfile dir_handle(::CreateFile(
-        win32::Utf8ToWide(user_dir).c_str(), READ_CONTROL | WRITE_DAC, 0,
-        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0));
-    if (dir_handle) {
-      BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
-      DWORD size = 0;
-      if (::GetTokenInformation(thread_token.get(), TokenUser, buffer,
-                                sizeof(buffer), &size)) {
-        PTOKEN_USER ptoken_user = reinterpret_cast<PTOKEN_USER>(buffer);
-        // Looks like in some environment, the profile foler's permission
-        // includes Administrators but does not include the user himself.
-        // In such a case, Mozc wouldn't work because Administrators identity
-        // is removed by sandboxing so we should recover the permission here.
-        // See http://b/2317718 for details.
-        WinSandbox::AddKnownSidToKernelObject(
-            dir_handle.get(), static_cast<SID*>(ptoken_user->User.Sid),
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT, GENERIC_ALL);
-      }
-    }
+    const volatile std::string user_dir = SystemUtil::GetUserProfileDirectory();
 
     // Revert from the impersonation token supplied by sandbox.
     // Note: This succeeds even when the thread is not impersonating.

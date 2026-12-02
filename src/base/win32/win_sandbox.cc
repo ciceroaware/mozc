@@ -38,6 +38,10 @@
 #include <strsafe.h>  // needs to come after other headers
 // clang-format on
 
+// <userenv.h> defines this as a macro, which would rename
+// SystemUtil::GetUserProfileDirectory.
+#undef GetUserProfileDirectory
+
 #include <cstddef>
 #include <cstdlib>
 #include <memory>
@@ -407,56 +411,6 @@ wil::unique_hlocal_security_descriptor WinSandbox::MakeSecurityDescriptor(
   return self_relative_desc;
 }
 
-bool WinSandbox::AddKnownSidToKernelObject(HANDLE object, const SID* known_sid,
-                                           DWORD inheritance_flag,
-                                           ACCESS_MASK access_mask) {
-  // We must pass |&descriptor| because 6th argument (|&old_dacl|) is
-  // non-null.  Actually, returned |old_dacl| points the memory block
-  // of |descriptor|, which must be freed by ::LocalFree API.
-  // http://msdn.microsoft.com/en-us/library/aa446654.aspx
-  wil::unique_hlocal_security_descriptor descriptor;
-  PACL old_dacl = nullptr;
-  DWORD error =
-      ::GetSecurityInfo(object, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
-                        nullptr, nullptr, &old_dacl, nullptr, descriptor.put());
-  // You need not to free |old_dacl| because |old_dacl| points inside of
-  // |descriptor|.
-
-  if (error != ERROR_SUCCESS) {
-    DLOG(ERROR) << "GetSecurityInfo failed" << error;
-    return false;
-  }
-
-  EXPLICIT_ACCESS new_access = {};
-  new_access.grfAccessMode = GRANT_ACCESS;
-  new_access.grfAccessPermissions = access_mask;
-  new_access.grfInheritance = inheritance_flag;
-  new_access.Trustee.pMultipleTrustee = nullptr;
-  new_access.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
-  new_access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-  // When |TrusteeForm| is TRUSTEE_IS_SID, |ptstrName| is a pointer to the SID
-  // of the trustee.
-  // http://msdn.microsoft.com/en-us/library/aa379636.aspx
-  new_access.Trustee.ptstrName =
-      reinterpret_cast<wchar_t*>(const_cast<SID*>(known_sid));
-
-  UniquePACL new_dacl;
-  error = ::SetEntriesInAcl(1, &new_access, old_dacl, new_dacl.put());
-  if (error != ERROR_SUCCESS) {
-    DLOG(ERROR) << "SetEntriesInAcl failed" << error;
-    return false;
-  }
-
-  error = ::SetSecurityInfo(object, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
-                            nullptr, nullptr, new_dacl.get(), nullptr);
-  if (error != ERROR_SUCCESS) {
-    DLOG(ERROR) << "SetSecurityInfo failed" << error;
-    return false;
-  }
-
-  return true;
-}
-
 // Local functions for SpawnSandboxedProcess.
 namespace {
 class StartupInfo {
@@ -548,6 +502,10 @@ bool SpawnSandboxedProcessImpl(std::wstring command_line,
   if (!impersonation_token) {
     return false;
   }
+
+  // The new process, which runs at low integrity level, cannot do this.
+  WinSandbox::EnsureDirectoryWritableFromSandbox(
+      win32::Utf8ToWide(SystemUtil::GetUserProfileDirectory()));
 
   wil::unique_hlocal_security_descriptor security_descriptor =
       WinSandbox::MakeSecurityDescriptor(WinSandbox::kIPCServerProcess);
@@ -1255,6 +1213,156 @@ bool WinSandbox::EnsureAllApplicationPackagesPermisssion(
     return false;
   }
   return ATL::AtlSetDacl(w_file_name.c_str(), SE_FILE_OBJECT, dacl);
+}
+
+namespace {
+
+// Returns true if |dacl| allows |sid| full access to the directory, and to
+// the files and the directories that inherit it.
+bool HasInheritableFullAccess(PACL dacl, PSID sid) {
+  if (dacl == nullptr) {
+    // A null DACL allows everyone full access.
+    return true;
+  }
+  GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+                             FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+  ACCESS_MASK self = 0;
+  ACCESS_MASK files = 0;
+  ACCESS_MASK directories = 0;
+  for (DWORD i = 0; i < dacl->AceCount; ++i) {
+    void* ace = nullptr;
+    if (!::GetAce(dacl, i, &ace)) {
+      return false;
+    }
+    if (static_cast<ACE_HEADER*>(ace)->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+      continue;
+    }
+    ACCESS_ALLOWED_ACE* allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+    if (!::EqualSid(&allowed->SidStart, sid)) {
+      continue;
+    }
+    ACCESS_MASK mask = allowed->Mask;
+    ::MapGenericMask(&mask, &mapping);
+    const BYTE flags = allowed->Header.AceFlags;
+    if ((flags & INHERIT_ONLY_ACE) == 0) {
+      self |= mask;
+    }
+    if ((flags & OBJECT_INHERIT_ACE) != 0) {
+      files |= mask;
+    }
+    if ((flags & CONTAINER_INHERIT_ACE) != 0) {
+      directories |= mask;
+    }
+  }
+  return (self & files & directories & FILE_ALL_ACCESS) == FILE_ALL_ACCESS;
+}
+
+bool AddInheritableFullAccess(std::wstring& directory, PACL old_dacl,
+                              PSID sid) {
+  EXPLICIT_ACCESS new_access = {};
+  new_access.grfAccessMode = GRANT_ACCESS;
+  new_access.grfAccessPermissions = FILE_ALL_ACCESS;
+  new_access.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+  new_access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+  new_access.Trustee.ptstrName = static_cast<wchar_t*>(sid);
+
+  UniquePACL new_dacl;
+  if (::SetEntriesInAcl(1, &new_access, old_dacl, new_dacl.put()) !=
+      ERROR_SUCCESS) {
+    return false;
+  }
+  return ::SetNamedSecurityInfoW(directory.data(), SE_FILE_OBJECT,
+                                 DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                 new_dacl.get(), nullptr) == ERROR_SUCCESS;
+}
+
+// Returns true if |sacl| has a low integrity label that the files and the
+// directories inherit.
+bool HasInheritableLowLabel(PACL sacl) {
+  if (sacl == nullptr) {
+    return false;
+  }
+  constexpr BYTE kInheritFlags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+  for (DWORD i = 0; i < sacl->AceCount; ++i) {
+    void* ace = nullptr;
+    if (!::GetAce(sacl, i, &ace)) {
+      return false;
+    }
+    const ACE_HEADER* header = static_cast<ACE_HEADER*>(ace);
+    if (header->AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE ||
+        (header->AceFlags & INHERIT_ONLY_ACE) != 0) {
+      continue;
+    }
+    PSID label_sid = &static_cast<SYSTEM_MANDATORY_LABEL_ACE*>(ace)->SidStart;
+    const DWORD level = *::GetSidSubAuthority(
+        label_sid, *::GetSidSubAuthorityCount(label_sid) - 1);
+    return level <= SECURITY_MANDATORY_LOW_RID &&
+           (header->AceFlags & kInheritFlags) == kInheritFlags;
+  }
+  return false;
+}
+
+bool SetInheritableLowLabel(std::wstring& directory) {
+  // Low mandatory level with no-write-up, inherited by files and directories.
+  wil::unique_hlocal_security_descriptor descriptor;
+  if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, descriptor.put(), nullptr)) {
+    return false;
+  }
+  BOOL present = FALSE;
+  BOOL defaulted = FALSE;
+  PACL sacl = nullptr;
+  if (!::GetSecurityDescriptorSacl(descriptor.get(), &present, &sacl,
+                                   &defaulted) ||
+      !present) {
+    return false;
+  }
+  return ::SetNamedSecurityInfoW(directory.data(), SE_FILE_OBJECT,
+                                 LABEL_SECURITY_INFORMATION, nullptr, nullptr,
+                                 nullptr, sacl) == ERROR_SUCCESS;
+}
+
+}  // namespace
+
+bool WinSandbox::EnsureDirectoryWritableFromSandbox(
+    std::wstring_view directory) {
+  wil::unique_process_handle token = OpenEffectiveToken(TOKEN_QUERY);
+  if (!token) {
+    return false;
+  }
+  wil::unique_hlocal_secure_ptr<TOKEN_USER> token_user =
+      AllocGetTokenInformation<TOKEN_USER>(token.get(), TokenUser);
+  if (!token_user) {
+    return false;
+  }
+
+  // Not CreateFile, which requires SYNCHRONIZE that the owner may not have.
+  std::wstring path(directory);
+  wil::unique_hlocal_security_descriptor descriptor;
+  PACL dacl = nullptr;
+  PACL sacl = nullptr;
+  if (::GetNamedSecurityInfoW(
+          path.c_str(), SE_FILE_OBJECT,
+          DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION, nullptr,
+          nullptr, &dacl, &sacl, descriptor.put()) != ERROR_SUCCESS) {
+    return false;
+  }
+
+  bool result = true;
+  if (!HasInheritableFullAccess(dacl, token_user->User.Sid)) {
+    // Looks like in some environment, the profile foler's permission
+    // includes Administrators but does not include the user himself.
+    // In such a case, Mozc wouldn't work because Administrators identity
+    // is removed by sandboxing so we should recover the permission here.
+    // See http://b/2317718 for details.
+    result = AddInheritableFullAccess(path, dacl, token_user->User.Sid);
+  }
+  if (!HasInheritableLowLabel(sacl)) {
+    // The label is lost when the directory is moved from where it is not
+    // inherited. Low integrity processes cannot write to it in that case.
+    result = SetInheritableLowLabel(path) && result;
+  }
+  return result;
 }
 
 }  // namespace mozc

@@ -29,15 +29,21 @@
 
 #include "base/win32/win_sandbox.h"
 
+#include <aclapi.h>
+#include <sddl.h>
 #include <wil/resource.h>
 #include <windows.h>
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "absl/types/span.h"
+#include "base/file/temp_dir.h"
+#include "base/win32/wide_char.h"
 #include "testing/gunit.h"
+#include "testing/mozctest.h"
 
 namespace mozc {
 namespace {
@@ -215,6 +221,132 @@ TEST(WinSandboxTest, GetSDDLForPrivateObject) {
             L"O:S-8"
             L"G:S-9"
             L"D:(A;;;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;S-8)");
+}
+
+constexpr SECURITY_INFORMATION kDaclAndLabel =
+    DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+
+std::wstring ToSddl(PSECURITY_DESCRIPTOR descriptor) {
+  wil::unique_hlocal_string sddl;
+  if (!::ConvertSecurityDescriptorToStringSecurityDescriptorW(
+          descriptor, SDDL_REVISION_1, kDaclAndLabel, sddl.put(), nullptr)) {
+    return L"";
+  }
+  return sddl.get();
+}
+
+// Returns the DACL and the integrity label of |path| in SDDL.
+std::wstring GetSddl(const std::wstring& path) {
+  wil::unique_hlocal_security_descriptor descriptor;
+  if (::GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, kDaclAndLabel,
+                              nullptr, nullptr, nullptr, nullptr,
+                              descriptor.put()) != ERROR_SUCCESS) {
+    return L"";
+  }
+  return ToSddl(descriptor.get());
+}
+
+// Returns |sddl| in the form that GetSddl returns for the same content.
+std::wstring NormalizeSddl(const std::wstring& sddl) {
+  wil::unique_hlocal_security_descriptor descriptor;
+  if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          sddl.c_str(), SDDL_REVISION_1, descriptor.put(), nullptr)) {
+    return L"";
+  }
+  return ToSddl(descriptor.get());
+}
+
+// Replaces the DACL of |path| with |sddl| without inheriting from the parent.
+bool SetProtectedDacl(const std::wstring& path, const std::wstring& sddl) {
+  wil::unique_hlocal_security_descriptor descriptor;
+  if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          sddl.c_str(), SDDL_REVISION_1, descriptor.put(), nullptr)) {
+    return false;
+  }
+  BOOL present = FALSE;
+  BOOL defaulted = FALSE;
+  PACL dacl = nullptr;
+  if (!::GetSecurityDescriptorDacl(descriptor.get(), &present, &dacl,
+                                   &defaulted)) {
+    return false;
+  }
+  return ::SetNamedSecurityInfoW(
+             const_cast<wchar_t*>(path.c_str()), SE_FILE_OBJECT,
+             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+             nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+}
+
+std::wstring GetCurrentUserSid() {
+  wil::unique_process_handle token;
+  BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+  DWORD size = 0;
+  wil::unique_hlocal_string sid;
+  if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, token.put()) ||
+      !::GetTokenInformation(token.get(), TokenUser, buffer, sizeof(buffer),
+                             &size) ||
+      !::ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid,
+                                sid.put())) {
+    return L"";
+  }
+  return sid.get();
+}
+
+TEST(WinSandboxTest, EnsureDirectoryWritableFromSandbox) {
+  const std::wstring user_sid = GetCurrentUserSid();
+  ASSERT_FALSE(user_sid.empty());
+  const TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::wstring dir = win32::Utf8ToWide(temp_dir.path());
+  const std::wstring child = dir + L"\\child.txt";
+  {
+    wil::unique_hfile file(::CreateFileW(child.c_str(), GENERIC_WRITE, 0,
+                                         nullptr, CREATE_NEW, 0, nullptr));
+    ASSERT_TRUE(file);
+  }
+
+  // The user is not listed, and there is no integrity label.
+  const std::wstring others = L"(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)";
+  // Makes sure that |temp_dir| can be deleted.
+  const auto restore = wil::scope_exit(
+      [&] { SetProtectedDacl(dir, L"D:(A;OICI;FA;;;" + user_sid + L")"); });
+  ASSERT_TRUE(SetProtectedDacl(dir, L"D:" + others));
+  ASSERT_EQ(GetSddl(dir), NormalizeSddl(L"D:PAI" + others));
+
+  EXPECT_TRUE(WinSandbox::EnsureDirectoryWritableFromSandbox(dir));
+  const std::wstring expected =
+      NormalizeSddl(L"D:PAI(A;OICI;FA;;;" + user_sid + L")" + others +
+                    L"S:AI(ML;OICI;NW;;;LW)");
+  EXPECT_EQ(GetSddl(dir), expected);
+  // The existing file inherits both.
+  EXPECT_EQ(GetSddl(child), NormalizeSddl(L"D:AI(A;ID;FA;;;" + user_sid +
+                                          L")(A;ID;FA;;;BA)(A;ID;FA;;;SY)"
+                                          L"S:AI(ML;ID;NW;;;LW)"));
+
+  // There is nothing to update for the second time.
+  EXPECT_TRUE(WinSandbox::EnsureDirectoryWritableFromSandbox(dir));
+  EXPECT_EQ(GetSddl(dir), expected);
+}
+
+TEST(WinSandboxTest, EnsureDirectoryWritableFromSandboxKeepsDacl) {
+  const std::wstring user_sid = GetCurrentUserSid();
+  ASSERT_FALSE(user_sid.empty());
+  const TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::wstring dir = win32::Utf8ToWide(temp_dir.path());
+
+  // The user is already listed, and there is no integrity label.
+  const std::wstring dacl =
+      L"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;" + user_sid + L")";
+  ASSERT_TRUE(SetProtectedDacl(dir, dacl));
+  ASSERT_EQ(GetSddl(dir), NormalizeSddl(dacl));
+
+  EXPECT_TRUE(WinSandbox::EnsureDirectoryWritableFromSandbox(dir));
+  EXPECT_EQ(GetSddl(dir), NormalizeSddl(dacl + L"S:AI(ML;OICI;NW;;;LW)"));
+}
+
+TEST(WinSandboxTest, EnsureDirectoryWritableFromSandboxNotFound) {
+  const TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::wstring dir = win32::Utf8ToWide(temp_dir.path());
+  EXPECT_FALSE(
+      WinSandbox::EnsureDirectoryWritableFromSandbox(dir + L"\\not_found"));
 }
 
 }  // namespace
