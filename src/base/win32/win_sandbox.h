@@ -152,7 +152,6 @@ class WinSandbox {
     IntegrityLevel integrity_level;
     uint32_t creation_flags;
     bool use_locked_down_job;
-    bool allow_ui_operation;
     bool in_system_dir;
   };
 

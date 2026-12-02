@@ -478,7 +478,7 @@ class LockedDownJob {
 
   bool IsValid() const { return (job_handle_ != nullptr); }
 
-  DWORD Init(const wchar_t* job_name, bool allow_ui_operation) {
+  DWORD Init(const wchar_t* job_name) {
     if (job_handle_ != nullptr) {
       return ERROR_ALREADY_INITIALIZED;
     }
@@ -502,21 +502,6 @@ class LockedDownJob {
         return ::GetLastError();
       }
     }
-
-    if (!allow_ui_operation) {
-      JOBOBJECT_BASIC_UI_RESTRICTIONS ui_restrictions = {};
-      ui_restrictions.UIRestrictionsClass =
-          JOB_OBJECT_UILIMIT_WRITECLIPBOARD | JOB_OBJECT_UILIMIT_READCLIPBOARD |
-          JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_GLOBALATOMS |
-          JOB_OBJECT_UILIMIT_DISPLAYSETTINGS |
-          JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS | JOB_OBJECT_UILIMIT_DESKTOP |
-          JOB_OBJECT_UILIMIT_EXITWINDOWS;
-      if (!::SetInformationJobObject(job_handle_, JobObjectBasicUIRestrictions,
-                                     &ui_restrictions,
-                                     sizeof(ui_restrictions))) {
-        return ::GetLastError();
-      }
-    }
     return ERROR_SUCCESS;
   }
 
@@ -535,9 +520,9 @@ class StartupInfo {
 
   STARTUPINFO* AsPtr() { return &startup_info_.StartupInfo; }
 
-  bool SetJob(bool allow_ui_operation) {
+  bool SetJob() {
     Cleanup();
-    const bool result = SetJobWithoutCleanup(allow_ui_operation);
+    const bool result = SetJobWithoutCleanup();
     if (!result) {
       Cleanup();
     }
@@ -545,9 +530,9 @@ class StartupInfo {
   }
 
  private:
-  bool SetJobWithoutCleanup(bool allow_ui_operation) {
+  bool SetJobWithoutCleanup() {
     job_ = std::make_unique<LockedDownJob>();
-    const DWORD error_code = job_->Init(nullptr, allow_ui_operation);
+    const DWORD error_code = job_->Init(nullptr);
     if (error_code != ERROR_SUCCESS) {
       return false;
     }
@@ -650,7 +635,7 @@ bool SpawnSandboxedProcessImpl(std::wstring command_line,
 
   StartupInfo startup_info_;
   if (info.use_locked_down_job) {
-    if (!startup_info_.SetJob(info.allow_ui_operation)) {
+    if (!startup_info_.SetJob()) {
       return false;
     }
     // Windows 8 and later allow nested jobs, hence CREATE_BREAKAWAY_FROM_JOB is
@@ -718,7 +703,6 @@ WinSandbox::SecurityInfo::SecurityInfo()
       integrity_level(WinSandbox::INTEGRITY_LEVEL_SYSTEM),
       creation_flags(0),
       use_locked_down_job(false),
-      allow_ui_operation(false),
       in_system_dir(false) {}
 
 bool WinSandbox::SpawnSandboxedProcess(absl::string_view path,
