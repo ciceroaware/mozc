@@ -40,7 +40,6 @@
 #include "absl/log/check.h"
 #include "absl/strings/string_view.h"
 #include "base/const.h"
-#include "base/system_util.h"
 #include "base/win32/win_util.h"
 #else  // _WIN32
 #include <unistd.h>
@@ -123,6 +122,21 @@ bool IsElevatedByUAC(const HANDLE hToken) {
 
   return (SECURITY_MANDATORY_MEDIUM_RID < *pdwIntegrityLevelRID);
 }
+
+// Returns true if the integrity level of the token is low or lower.
+bool IsLowIntegrityOrLower(const HANDLE token) {
+  BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+  DWORD size = 0;
+  if (!::GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer),
+                             &size)) {
+    return false;
+  }
+  const TOKEN_MANDATORY_LABEL* label =
+      reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buffer);
+  const DWORD* rid =
+      ::GetSidSubAuthority(label->Label.Sid, 0 /* index 0 always exists */);
+  return rid != nullptr && *rid <= SECURITY_MANDATORY_LOW_RID;
+}
 #endif  // _WIN32
 }  // namespace
 
@@ -180,23 +194,13 @@ RunLevel::RunLevelType RunLevel::GetRunLevel(RunLevel::RequestType type) {
       return RunLevel::DENY;
     }
 
-    // Thread token must be created by sandbox.
-    if (!thread_token) {
+    // The integrity level must be lowered by sandbox.
+    if (!IsLowIntegrityOrLower(process_token.get())) {
       return RunLevel::DENY;
     }
 
-    // Get the server path before the process is sandboxed.
-    // SHGetFolderPath may fail in a sandboxed process.
-    // See http://b/2301066 for details.
-    // 'volatile' is used here to make sure calling GetServerDirectory.
-    // It internally initializes caches of file paths.
-    const volatile std::string sys_dir = SystemUtil::GetServerDirectory();
-
-    // Get the user profile path here because of the same reason.
-    // See http://b/2301066 for details.
-    const volatile std::string user_dir = SystemUtil::GetUserProfileDirectory();
-
-    // Revert from the impersonation token supplied by sandbox.
+    // Revert from the impersonation token that an older client, which can
+    // remain loaded in running applications after an update, still supplies.
     // Note: This succeeds even when the thread is not impersonating.
     if (!::RevertToSelf()) {
       return RunLevel::DENY;

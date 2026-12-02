@@ -131,7 +131,6 @@ bool ServerLauncher::StartServer(ClientInterface *client) {
   // You cannot use WinSandbox::USER_INTERACTIVE here because restricted token
   // seems to prevent WinHTTP from using SSL. b/5502343
   info.primary_level = WinSandbox::USER_NON_ADMIN;
-  info.impersonation_level = WinSandbox::USER_RESTRICTED_SAME_ACCESS;
   info.integrity_level = WinSandbox::INTEGRITY_LEVEL_LOW;
   info.restrict_child_process_creation = true;
   info.in_system_dir = true;  // use system dir not to lock current directory

@@ -496,44 +496,14 @@ bool SpawnSandboxedProcessImpl(std::wstring command_line,
     return false;
   }
 
-  wil::unique_process_handle impersonation_token =
-      WinSandbox::GetRestrictedTokenHandleForImpersonation(
-          process_token.get(), info.impersonation_level, info.integrity_level);
-  if (!impersonation_token) {
-    return false;
-  }
-
   // The new process, which runs at low integrity level, cannot do this.
   WinSandbox::EnsureDirectoryWritableFromSandbox(
       win32::Utf8ToWide(SystemUtil::GetUserProfileDirectory()));
 
   wil::unique_hlocal_security_descriptor security_descriptor =
       WinSandbox::MakeSecurityDescriptor(WinSandbox::kIPCServerProcess);
-  if (security_descriptor) {
-    // Override the impersonation thread token's DACL to avoid http://b/1728895
-    // On Windows Server, the objects created by a member of
-    // the built-in administrators group do not always explicitly
-    // allow the current user to access the objects.
-    // Instead, such objects implicitly allow the user by allowing
-    // the built-in administratros group.
-    // However, Mozc asks Sandbox to remove the built-in administrators
-    // group from the current user's groups. Thus the impersonation thread
-    // cannot even look at its own thread token.
-    // That prevents GetRunLevel() from verifying its own thread identity.
-    // Note: Overriding the thread token's
-    // DACL will not elevate the thread's running context.
-    if (!::SetKernelObjectSecurity(impersonation_token.get(),
-                                   DACL_SECURITY_INFORMATION,
-                                   security_descriptor.get())) {
-      const DWORD last_error = ::GetLastError();
-      DLOG(ERROR) << "SetKernelObjectSecurity failed. Error: " << last_error;
-      return false;
-    }
-  }
 
-  // CREATE_SUSPENDED is still needed for us to call ::SetThreadToken before
-  // starting its main thread.
-  DWORD creation_flags = info.creation_flags | CREATE_SUSPENDED;
+  DWORD creation_flags = info.creation_flags;
 
   StartupInfo startup_info_;
   if (info.restrict_child_process_creation) {
@@ -582,17 +552,6 @@ bool SpawnSandboxedProcessImpl(std::wstring command_line,
     return false;
   }
 
-  // Change the token of the main thread of the new process for the
-  // impersonation token with more rights.
-  if (!::SetThreadToken(&process_info.hThread, impersonation_token.get())) {
-    const DWORD last_error = ::GetLastError();
-    DLOG(ERROR) << "SetThreadToken failed. Error: " << last_error;
-    ::TerminateProcess(process_info.hProcess, 0);
-    return false;
-  }
-
-  ::ResumeThread(process_info.hThread);
-
   *pid = process_info.dwProcessId;
 
   return true;
@@ -602,7 +561,6 @@ bool SpawnSandboxedProcessImpl(std::wstring command_line,
 
 WinSandbox::SecurityInfo::SecurityInfo()
     : primary_level(WinSandbox::USER_LOCKDOWN),
-      impersonation_level(WinSandbox::USER_LOCKDOWN),
       integrity_level(WinSandbox::INTEGRITY_LEVEL_SYSTEM),
       creation_flags(0),
       restrict_child_process_creation(false),
@@ -1151,30 +1109,6 @@ wil::unique_process_handle WinSandbox::GetRestrictedTokenHandle(
     return nullptr;
   }
   return token_handle;
-}
-
-wil::unique_process_handle WinSandbox::GetRestrictedTokenHandleForImpersonation(
-    HANDLE effective_token, TokenLevel security_level,
-    IntegrityLevel integrity_level) {
-  wil::unique_process_handle new_token = GetRestrictedTokenHandle(
-      effective_token, security_level, integrity_level);
-  if (!new_token) {
-    return nullptr;
-  }
-
-  wil::unique_process_handle impersonation_token;
-  if (!::DuplicateToken(new_token.get(), SecurityImpersonation,
-                        impersonation_token.put())) {
-    return nullptr;
-  }
-
-  wil::unique_process_handle restricted_token;
-  if (!::DuplicateHandle(::GetCurrentProcess(), impersonation_token.get(),
-                         ::GetCurrentProcess(), restricted_token.put(),
-                         TOKEN_ALL_ACCESS, FALSE, 0)) {
-    return nullptr;
-  }
-  return restricted_token;
 }
 
 bool WinSandbox::EnsureAllApplicationPackagesPermisssion(

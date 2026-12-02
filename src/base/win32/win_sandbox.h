@@ -138,7 +138,6 @@ class WinSandbox {
   struct SecurityInfo {
     SecurityInfo();
     TokenLevel primary_level;
-    TokenLevel impersonation_level;
     IntegrityLevel integrity_level;
     uint32_t creation_flags;
     // Not compatible with console applications launched with
@@ -169,12 +168,6 @@ class WinSandbox {
   // Returns true if a restricted token handle is successfully assigned into
   // |restricted_token|.
   static wil::unique_process_handle GetRestrictedTokenHandle(
-      HANDLE effective_token, TokenLevel security_level,
-      IntegrityLevel integrity_level);
-
-  // Returns true if a restricted token handle for impersonation is
-  // successfully assigned into |restricted_token|.
-  static wil::unique_process_handle GetRestrictedTokenHandleForImpersonation(
       HANDLE effective_token, TokenLevel security_level,
       IntegrityLevel integrity_level);
 

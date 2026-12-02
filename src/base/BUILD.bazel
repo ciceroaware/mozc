@@ -664,7 +664,6 @@ mozc_cc_library(
     visibility = ["//:__subpackages__"],
     deps = [
         ":const",
-        ":system_util",
         ":util",
         "@com_google_absl//absl/strings",
     ] + mozc_select(
