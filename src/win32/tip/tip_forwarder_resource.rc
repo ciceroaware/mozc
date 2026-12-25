@@ -1,0 +1,19 @@
+#include "winres.h"
+
+LANGUAGE LANG_JAPANESE, SUBLANG_DEFAULT
+
+/////////////////////////////////////////////////////////////////////////////
+//
+// Version
+//
+
+#if defined(GOOGLE_JAPANESE_INPUT_BUILD)
+  #define MOZC_RES_FILE_DESCRIPTION "Google 日本語入力 TIP モジュール フォワーダー"
+  #define MOZC_RES_INTERNAL_NAME "GoogleIMEJaTIP64X"
+  #define MOZC_RES_ORIGINAL_FILENAME "GoogleIMEJaTIP64X.dll"
+#elif defined(MOZC_BUILD)
+  #define MOZC_RES_FILE_DESCRIPTION "Mozc TIP Module Forwarder"
+  #define MOZC_RES_INTERNAL_NAME "mozc_tip64x"
+  #define MOZC_RES_ORIGINAL_FILENAME "mozc_tip64x.dll"
+#endif
+#define MOZC_RES_FILETYPE VFT_DLL

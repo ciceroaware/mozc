@@ -243,6 +243,7 @@ bzl_library(
         "//bazel/win32:win32_resource_bzl",
         "//devtools/build_cleaner/skylark:build_defs_lib",
         "@bazel_skylib//rules:select_file",
+        "@bazel_skylib//rules:write_file",
         "@build_bazel_rules_apple//apple:macos",
         "@rules_cc//cc:core_rules",
         "@rules_python//python:defs.bzl",

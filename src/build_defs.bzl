@@ -43,6 +43,7 @@ See also: https://bazel.build/rules/bzl-style#rules
 """
 
 load("@bazel_skylib//rules:select_file.bzl", "select_file")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@build_bazel_rules_apple//apple:macos.bzl", "macos_application", "macos_bundle", "macos_unit_test")
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
@@ -283,7 +284,8 @@ def _win_executable_transition_impl(
     features = settings["//command_line_option:features"]
     platforms = settings["//command_line_option:platforms"]
 
-    features = _append_if_absent(features, "generate_pdb_file")
+    if attr.pdb_file:
+        features = _append_if_absent(features, "generate_pdb_file")
 
     # Removing a feature from the list does not disable it when the toolchain
     # enables it by default. Explicitly enable one and disable the other.
@@ -348,7 +350,6 @@ _mozc_win_build_rule = rule(
         ),
         "pdb_file": attr.label(
             allow_files = True,
-            mandatory = True,
         ),
         "static_crt": attr.bool(),
         "platform": attr.label(),
@@ -503,6 +504,109 @@ def mozc_win32_cc_prod_binary(
 
 register_extension_info(
     extension = mozc_win32_cc_prod_binary,
+    label_regex_for_dep = "{extension_name}",
+)
+
+def mozc_win32_arm64x_forwarder_dll(
+        name,
+        executable_name_map,
+        arm64_dll_name_map,
+        x64_dll_name_map,
+        exports,
+        deps = [],
+        tags = MOZC_TAGS.WIN_ONLY,
+        target_compatible_with = ["@platforms//os:windows"],
+        visibility = None):
+    """A rule to build an ARM64X pure forwarder DLL.
+
+    An ARM64X pure forwarder DLL has no code. It forwards its exported functions
+    to the ARM64 DLL when loaded into an ARM64 process, and to the x64 DLL when
+    loaded into an x64 process.
+
+    See the following document for more details:
+    https://learn.microsoft.com/en-us/windows/arm/arm64x-build#building-an-arm64x-pure-forwarder-dll
+
+    Unlike the steps in the above document, neither empty object files nor
+    import libraries are necessary for lld-link.
+
+    Args:
+      name: name of the target.
+      executable_name_map: a map from the branding name to the DLL name.
+      arm64_dll_name_map: a map from the branding name to the ARM64 DLL name.
+      x64_dll_name_map: a map from the branding name to the x64 DLL name.
+      exports: names of the functions to be forwarded.
+      deps: deps to build the DLL, e.g. Win32 resources.
+      tags: optional. Tags for the targets.
+      target_compatible_with: optional. Defines target platforms.
+      visibility: optional. The visibility of the target.
+    """
+    target_name = executable_name_map.get(BRANDING, None)
+    if target_name == None:
+        return
+
+    def_files = {
+        name + "_arm64.def": arm64_dll_name_map[BRANDING],
+        name + "_x64.def": x64_dll_name_map[BRANDING],
+    }
+    for def_file, dll_name in def_files.items():
+        write_file(
+            name = def_file.replace(".", "_"),
+            out = def_file,
+            content = ["EXPORTS"] + [
+                "    {0} = {1}.{0}".format(export, dll_name.removesuffix(".dll"))
+                for export in exports
+            ] + [""],
+            tags = tags,
+            target_compatible_with = target_compatible_with,
+            visibility = ["//visibility:private"],
+        )
+
+    # The linker embeds the output file name into the DLL. Use a subdirectory so
+    # that the name does not conflict with the output of _mozc_win_build_rule.
+    intermediate_name = name + "_/" + target_name
+    mozc_cc_binary(
+        name = intermediate_name,
+        additional_linker_inputs = [name + "_arm64.def"],
+        features = [
+            # Do not let the toolchain override /MACHINE:ARM64X.
+            "-default_link_flags",
+        ],
+        linkopts = [
+            "/MACHINE:ARM64X",
+            "/NOENTRY",
+            "/SUBSYSTEM:WINDOWS",
+            "/DEFARM64NATIVE:$(execpath %s_arm64.def)" % name,
+            # Set LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (0x100) as the default load
+            # flag used by Windows when resolving dependent DLLs (including
+            # forwarded exports) of this DLL, so that forwarded exports are
+            # resolved from the directory where this DLL exists no matter how it
+            # is loaded.
+            # https://learn.microsoft.com/en-us/cpp/build/reference/dependentloadflag
+            # https://github.com/google/mozc/issues/1627
+            "/DEPENDENTLOADFLAG:0x100",
+        ],
+        linkshared = True,
+        tags = tags,
+        target_compatible_with = target_compatible_with,
+        visibility = ["//visibility:private"],
+        win_def_file = name + "_x64.def",
+        deps = deps,
+    )
+
+    # Link with the libraries for ARM64, which also support ARM64X. The static
+    # CRT provides _load_config_used, where /DEPENDENTLOADFLAG is stored.
+    _mozc_win_build_rule(
+        name = name,
+        platform = "//:windows-arm64",
+        static_crt = True,
+        tags = tags,
+        target = intermediate_name,
+        target_compatible_with = target_compatible_with,
+        visibility = visibility,
+    )
+
+register_extension_info(
+    extension = mozc_win32_arm64x_forwarder_dll,
     label_regex_for_dep = "{extension_name}",
 )
 

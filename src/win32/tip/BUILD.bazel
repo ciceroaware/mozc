@@ -34,25 +34,13 @@ load(
     "MOZC_TAGS",
     "mozc_cc_library",
     "mozc_cc_test",
-    "mozc_py_binary",
+    "mozc_win32_arm64x_forwarder_dll",
     "mozc_win32_cc_prod_binary",
     "mozc_win32_resource_from_template",
 )
-load("//:config.bzl", "BRANDING")
 load(
     "//bazel/win32:build_defs.bzl",
     "features_gdi",
-)
-
-mozc_py_binary(
-    name = "build_tip_forwarder_dll",
-    srcs = ["build_tip_forwarder_dll.py"],
-    test_lib = False,
-    visibility = ["//visibility:private"],
-    deps = [
-        "//build_tools:mozc_version_lib",
-        "//build_tools:vs_util",
-    ],
 )
 
 mozc_cc_library(
@@ -133,26 +121,37 @@ mozc_win32_cc_prod_binary(
     ],
 )
 
-genrule(
+mozc_win32_arm64x_forwarder_dll(
     name = "mozc_tip64x",
-    srcs = [
-        "//base:mozc_version_txt",
+    arm64_dll_name_map = {
+        "Mozc": "mozc_tip64arm.dll",
+        "GoogleJapaneseInput": "GoogleIMEJaTIP64Arm.dll",
+    },
+    executable_name_map = {
+        "Mozc": "mozc_tip64x.dll",
+        "GoogleJapaneseInput": "GoogleIMEJaTIP64X.dll",
+    },
+    exports = [
+        "DllCanUnloadNow",
+        "DllGetClassObject",
     ],
-    outs = ["mozc_tip64x.dll" if BRANDING == "Mozc" else "GoogleIMEJaTIP64X.dll"],
-    cmd = " ".join([
-        "$(location :build_tip_forwarder_dll)",
-        "--output=$@",
-        "--version_file=$(location //base:mozc_version_txt)",
-        "--branding=" + BRANDING,
-        "--clang_cl=\"$(CC)\"",
-        "--lld_link=\"$(LD)\"",
-    ]),
+    tags = MOZC_TAGS.WIN_ONLY,
     target_compatible_with = ["@platforms//os:windows"],
-    toolchains = ["@rules_cc//cc:current_cc_toolchain"],
-    tools = [
-        ":build_tip_forwarder_dll",
-    ],
     visibility = ["//win32/installer:__subpackages__"],  # Scheuklappen: keep
+    x64_dll_name_map = {
+        "Mozc": "mozc_tip64.dll",
+        "GoogleJapaneseInput": "GoogleIMEJaTIP64.dll",
+    },
+    deps = [
+        ":mozc_tip_forwarder_resource",
+    ],
+)
+
+mozc_win32_resource_from_template(
+    name = "mozc_tip_forwarder_resource",
+    src = "tip_forwarder_resource.rc",
+    tags = MOZC_TAGS.WIN_ONLY,
+    target_compatible_with = ["@platforms//os:windows"],
 )
 
 mozc_win32_resource_from_template(
